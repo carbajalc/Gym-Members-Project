@@ -1,0 +1,309 @@
+---
+title: "Gym_Members_Project"
+author: "Christina Carbajal"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# Data Loading and Preprocessing
+library(ggcorrplot)
+library(readr)
+library(corrplot)
+
+gym_data = read_csv("/Users/Nani/OneDrive/Documents/STA4241/gym_members_exercise_tracking.csv")
+
+# Checked for nulls and duplicates, none to both
+# 2 cols are categorical, converting to numeric vals
+
+gym_data$Gender = as.integer(factor(gym_data$Gender)) # 2 types
+gym_data$Workout_Type = as.integer(factor(gym_data$Workout_Type)) # 4 types
+
+# Seeing any correlations between covariates
+corr_table = cor(gym_data)
+ggcorrplot(corr_table, lab = FALSE, colors = c("blue", "white", "red"))
+# Few strong negative/positive correlations, pca may not do well
+
+```
+
+```{r}
+# Separating data
+library(caret)
+library(smotefamily)
+gym_data = as.data.frame(gym_data)
+
+# From research, used as threshold
+max_bmi = 24.9 
+min_bmi = 18.5
+
+# Creating new class column for body types based on BMI
+body_type = matrix(nrow = nrow(gym_data))
+gym_data = cbind(gym_data, body_type)
+for(i in 1:nrow(gym_data)){
+  if(gym_data[i, 15] > max_bmi){
+    gym_data[i, 16] = 0 # Endomorphs
+  }
+  else if(gym_data[i, 15] < min_bmi){
+    gym_data[i, 16] = 1 # Ectomorphs
+  }
+  else{
+    gym_data[i, 16] = 2 # Mesomorphs
+  }
+}
+
+# Seeing distributions of data
+hist(gym_data$BMI)
+hist(gym_data$body_type)
+
+# Creating Error Matrix to save errors
+error_mat = matrix(ncol = 6)
+colnames(error_mat) = c("Multinomial Logistic Regression", "Lasso Regression", "Ridge Regression", "Elastic Regression", "Principal Component Regression", "Tree Regression")
+
+set.seed(1)
+
+# Fixing column names for balancing
+gym_data = gym_data[, -15]
+colnames(gym_data)[colnames(gym_data) == "Weight (kg)"] = "Weight_kg"
+colnames(gym_data)[colnames(gym_data) == "Workout_Frequency (days/week)"] = "Workout_Frequency_Days"
+colnames(gym_data)[colnames(gym_data) == "Height (m)"] = "Height_m"
+colnames(gym_data)[colnames(gym_data) == "Session_Duration (hours)"] = "Session_Duration_hrs"
+colnames(gym_data)[colnames(gym_data) == "Water_Intake (liters)"] = "Water_Intake_Liters"
+
+# Balancing data
+# Apply SMOTE for multiclass data
+smote_result = SMOTE(X = gym_data[, -which(names(gym_data) == "body_type")],
+                      target = gym_data$body_type, K = 5, dup_size = 1)                                         
+# Extract the balanced data
+balanced_data = smote_result$data
+balanced_data$class = as.factor(balanced_data$class)
+colnames(balanced_data)[colnames(balanced_data) == "class"] = "body_type"
+hist(as.numeric(balanced_data$body_type))
+
+# Full Gym data split
+gym_samp = sample(c(TRUE, FALSE), nrow(balanced_data), replace=TRUE, prob=c(0.8,0.2))
+gym_train = balanced_data[gym_samp, ]
+gym_test = balanced_data[!gym_samp, ]
+
+```
+
+```{r}
+# Logistic Regression
+library(nnet)
+
+# Creates linear model, gathers predictions, outputs mean squared estimate
+gym_glm =  multinom(body_type ~., data = gym_train)
+gym_pred = predict(gym_glm, gym_test[, 1:14], type = "class")
+gym_glm_error = mean(gym_pred != gym_test$body_type)
+error_mat[1] = gym_glm_error
+
+# Printing MSEs
+sprintf("Multinomial Logistic Regression Model: %f", gym_glm_error)
+print(coef(gym_glm))
+
+# Key Notes
+# Height matters most, then water intake, then age
+# For workout variables only: cals burned, freq, exp level, workout, duration
+
+```
+
+```{r}
+# Lasso Regression
+library(glmnet)
+
+# Finding best lambda val through cross-validation
+gym_lasso = cv.glmnet(x = as.matrix(gym_train[, 1:14]), y = gym_train[, 15], 
+                      alpha = 1, family = "multinomial")
+lambda_val = gym_lasso$lambda.min
+  
+# Refitting using lambda val
+best_gym_lasso = glmnet(x = as.matrix(gym_train[, 1:14]), y = gym_train[, 15],
+                        alpha = 1, lambda = lambda_val, 
+                        family = "multinomial")
+  
+# Saving beta vals and MSE
+beta_vals = best_gym_lasso$beta
+gym_lasso_pred = predict(best_gym_lasso, as.matrix(gym_test[, 1:14]), 
+                         type = "class")
+gym_lasso_error = mean(gym_lasso_pred != gym_test$body_type)
+error_mat[2] = gym_lasso_error
+print(beta_vals)
+print(gym_lasso_error)
+
+# Key Notes
+# Endo
+# 0 weight: age, avgbpm, restbpm, cals, freq
+# Highest weight: gender
+# Workout variables: exp level, workout type, duration
+# Ecto
+# 0 weight: maxbpm, avgbpm, duration, cals, workout type, water
+# Highest weight: height
+# Workout variables: freq, exp level
+# Meso
+# 0 weight: gender, weight, height, maxbpm, avgbpm, fat%, exp level
+# Highest weight: water
+# Workout variables: cals, workout type, freq, duration
+```
+
+```{r}
+# Ridge Regression
+
+# Finding best lambda val through cross-validation
+gym_ridge = cv.glmnet(x = as.matrix(gym_train[, 1:14]), y = gym_train[, 15], 
+                      alpha = 0, family = "multinomial")
+lambda_val_ridge = gym_ridge$lambda.min
+  
+# Refitting using lambda val
+best_gym_ridge = glmnet(x = as.matrix(gym_train[, 1:14]), y = gym_train[, 15],
+                        alpha = 0, lambda = lambda_val_ridge, 
+                        family = "multinomial")
+  
+# Saving beta vals and MSE
+beta_vals_ridge = best_gym_ridge$beta
+gym_ridge_pred = predict(best_gym_ridge, as.matrix(gym_test[, 1:14]), 
+                         type = "class")
+gym_ridge_error = mean(gym_ridge_pred != gym_test$body_type)
+error_mat[3] = gym_ridge_error
+print(beta_vals_ridge)
+print(gym_ridge_error)
+
+# Key Notes
+# Endo
+# Highest weight: height
+# Workout variables: exp level, duration, workout type, cals, freq
+# Ecto
+# Highest weight: height
+# Workout variables: workout type, freq, cals, exp level, duration
+# Meso
+# Highest weight: height
+# Workout variables: exp level, duration, cals, freq, workout type
+```
+
+```{r}
+# Elastic Net Regression
+
+# Finding best lambda val through cross-validation
+gym_elastic = cv.glmnet(x = as.matrix(gym_train[, 1:14]), y = gym_train[, 15],
+                      alpha = 0.5, family = "multinomial")
+lambda_val_elastic = gym_elastic$lambda.min
+  
+# Refitting using lambda val
+best_gym_elastic = glmnet(x = as.matrix(gym_train[, 1:14]), 
+                          y = gym_train[, 15], alpha = 0.5, 
+                          lambda = lambda_val_elastic, family = "multinomial")
+  
+# Saving beta vals and MSE
+beta_vals_elastic = best_gym_elastic$beta
+gym_elastic_pred = predict(best_gym_elastic, as.matrix(gym_test[, 1:14]), 
+                         type = "class")
+gym_elastic_error = mean(gym_elastic_pred != gym_test$body_type)
+error_mat[4] = gym_elastic_error
+print(beta_vals_elastic)
+print(gym_elastic_error)
+
+# Key Notes
+# Endo
+# 0 weight: freq
+# Highest weight: gender
+# Workout variables: duration, workout type, exp level, cals
+# Ecto
+# 0 weight: gender, maxbpm, avgbpm, restbpm, duration, cals, water
+# Highest weight: Height
+# Workout variables: freq, workout type, exp level
+# Meso
+# 0 weight: age, workout type, fat%, exp level
+# Highest weight: height
+# Workout variables: cals, freq, duration
+```
+
+```{r}
+# PCA
+library(pls)
+library(caret)
+
+# Checking how many principal comps to use
+gym_pca = princomp(scale(gym_train[, 1:14]))
+screeplot(gym_pca, type = "l")
+
+# Both methods look like about 3 comps explain most variability
+# Using optimum comps for final 
+best_gym_pcr = plsda(gym_train[, 1:14], as.factor(gym_train$body_type), ncomp = 3)
+gym_pcr_pred = predict(best_gym_pcr, as.matrix(gym_test[, 1:14]), 
+                         type = "class")
+gym_pcr_error = mean(gym_pcr_pred != gym_test$body_type)
+error_mat[5] = gym_pcr_error
+print(gym_pcr_error)
+print(best_gym_pcr$loadings)
+
+
+# Key Notes
+# Comp 1: cals used
+# Comp 2: weight and cals
+# Comp 3: maxbpm, restbpm, age, avgbpm
+
+```
+
+```{r}
+# Decision Tree Regression
+library(rpart)
+
+# Making full tree
+gym_tree = rpart(body_type ~ ., data = gym_train, method = 'class')
+
+# CV on tree
+printcp(gym_tree)
+
+# Pruning tree
+min_split = gym_tree$cptable[which.min(gym_tree$cptable[,"xerror"]),"CP"] 
+pruned_gym_tree = prune(gym_tree, cp = min_split)
+rpart.plot::rpart.plot(pruned_gym_tree)
+
+# Making predictions
+gym_tree_pred = predict(pruned_gym_tree, as.data.frame(gym_test[, 1:14]), 
+                        type = "class")
+gym_tree_error = mean(gym_tree_pred != gym_test$body_type)
+error_mat[6] = gym_tree_error
+print(gym_tree_error)
+
+# Splits were made on weight and height
+```
+
+```{r}
+# No Height, Weight, or Gender column
+small_gym_train = subset(gym_train, select = -c(Weight_kg, Height_m, Gender))
+small_gym_test = subset(gym_test, select = -c(Weight_kg, Height_m, Gender))
+
+small_gym_tree = rpart(body_type ~ ., data = small_gym_train, method = 'class')
+min_split = small_gym_tree$cptable[which.min(small_gym_tree$cptable[,"xerror"]),"CP"] 
+pruned_gym_tree_2 = prune(small_gym_tree, cp = min_split)
+rpart.plot::rpart.plot(pruned_gym_tree_2)
+
+# Making predictions
+gym_tree_pred_2 = predict(pruned_gym_tree_2, as.data.frame(small_gym_test[, 1:11]), 
+                        type = "class")
+gym_tree_error_2 = mean(gym_tree_pred_2 != small_gym_test$body_type)
+print(gym_tree_error_2)
+
+
+```
+
+```{r}
+# Comparing errors
+print(error_mat) # Lasso did best
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
